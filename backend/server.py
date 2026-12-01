@@ -23,12 +23,20 @@ from passlib.context import CryptContext
 from jose import JWTError, jwt
 from pymongo.errors import DuplicateKeyError
 
-from backend.nlp_pipeline import (
-    compute_bias_statistics,
-    compute_hybrid_similarity,
-    compute_lexical_similarity,
-    verify_tailored_grounding,
-)
+try:
+    from backend.nlp_pipeline import (
+        compute_bias_statistics,
+        compute_hybrid_similarity,
+        compute_lexical_similarity,
+        verify_tailored_grounding,
+    )
+except ModuleNotFoundError:
+    from nlp_pipeline import (
+        compute_bias_statistics,
+        compute_hybrid_similarity,
+        compute_lexical_similarity,
+        verify_tailored_grounding,
+    )
 
 # ── Step 1: Prompt versioning ───────────────────────────────────────────────
 PROMPT_VERSION = "v2.0"
