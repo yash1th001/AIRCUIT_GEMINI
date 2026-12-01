@@ -60,7 +60,7 @@ client = AsyncIOMotorClient(mongo_url, tlsCAFile=certifi.where(), connect=False)
 db = client[os.environ.get('DB_NAME', 'resume_analyzer_db')]
 
 # Auth config
-SECRET_KEY = os.environ.get('JWT_SECRET', '').strip()
+SECRET_KEY = (os.environ.get('JWT_SECRET') or os.environ.get('JWT_SECRET_KEY') or '').strip()
 ALGORITHM = "HS256"
 ACCESS_TTL_MIN = int(os.environ.get('ACCESS_TTL_MIN', '15'))
 REFRESH_TTL_DAYS = int(os.environ.get('REFRESH_TTL_DAYS', '7'))
