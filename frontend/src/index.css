@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -6,7 +6,7 @@
 
 @layer base {
   :root {
-    --background: 210 20% 98%;
+    --background: 210 33% 98%;
     --foreground: 222 47% 11%;
 
     --card: 0 0% 100%;
@@ -15,23 +15,23 @@
     --popover: 0 0% 100%;
     --popover-foreground: 222 47% 11%;
 
-    --primary: 234 89% 54%;
+    --primary: 238 78% 58%;
     --primary-foreground: 0 0% 100%;
 
-    --secondary: 215 28% 17%;
+    --secondary: 230 32% 13%;
     --secondary-foreground: 210 40% 98%;
 
-    --muted: 210 20% 94%;
-    --muted-foreground: 215 16% 47%;
+    --muted: 220 25% 94%;
+    --muted-foreground: 220 14% 46%;
 
-    --accent: 160 84% 39%;
+    --accent: 163 65% 38%;
     --accent-foreground: 0 0% 100%;
 
     --destructive: 0 84% 60%;
     --destructive-foreground: 210 40% 98%;
 
-    --border: 214 32% 91%;
-    --input: 214 32% 91%;
+    --border: 220 22% 89%;
+    --input: 220 22% 89%;
     --ring: 234 89% 54%;
 
     --radius: 0.75rem;
@@ -42,13 +42,14 @@
     --score-average: 38 92% 50%;
     --score-poor: 0 84% 60%;
     
-    --gradient-hero: linear-gradient(135deg, hsl(234 89% 54%) 0%, hsl(262 83% 58%) 100%);
-    --gradient-card: linear-gradient(180deg, hsl(0 0% 100%) 0%, hsl(210 20% 98%) 100%);
-    --gradient-score: linear-gradient(135deg, hsl(160 84% 39%) 0%, hsl(160 84% 50%) 100%);
-    
-    --shadow-card: 0 4px 6px -1px hsl(222 47% 11% / 0.05), 0 2px 4px -2px hsl(222 47% 11% / 0.05);
-    --shadow-card-hover: 0 10px 15px -3px hsl(222 47% 11% / 0.08), 0 4px 6px -4px hsl(222 47% 11% / 0.05);
-    --shadow-elevated: 0 20px 25px -5px hsl(222 47% 11% / 0.1), 0 8px 10px -6px hsl(222 47% 11% / 0.1);
+    --shadow-card: 0 1px 3px hsl(222 47% 11% / 0.06);
+    --shadow-card-hover: 0 3px 8px hsl(222 47% 11% / 0.08);
+    --shadow-elevated: 0 8px 18px hsl(222 47% 11% / 0.1);
+
+    /* Kept as solid surfaces so legacy utility classes stay calm and legible. */
+    --gradient-hero: linear-gradient(135deg, hsl(238 78% 58%), hsl(267 72% 60%));
+    --gradient-card: hsl(0 0% 100%);
+    --gradient-score: linear-gradient(135deg, hsl(163 65% 38%), hsl(177 61% 42%));
 
     --sidebar-background: 0 0% 98%;
     --sidebar-foreground: 240 5.3% 26.1%;
@@ -70,7 +71,7 @@
     --popover: 222 47% 9%;
     --popover-foreground: 210 40% 98%;
 
-    --primary: 234 89% 64%;
+    --primary: 214 85% 70%;
     --primary-foreground: 0 0% 100%;
 
     --secondary: 217 33% 17%;
@@ -79,7 +80,7 @@
     --muted: 217 33% 17%;
     --muted-foreground: 215 20% 65%;
 
-    --accent: 160 84% 45%;
+    --accent: 158 55% 55%;
     --accent-foreground: 0 0% 100%;
 
     --destructive: 0 63% 31%;
@@ -115,11 +116,11 @@
 
   body {
     @apply bg-background text-foreground antialiased;
-    font-family: 'Inter', sans-serif;
+    font-family: 'DM Sans', sans-serif;
   }
 
   h1, h2, h3, h4, h5, h6 {
-    font-family: 'Instrument Sans', sans-serif;
+    font-family: 'Plus Jakarta Sans', sans-serif;
   }
 }
 
@@ -357,6 +358,12 @@
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
     background-clip: text;
+  }
+
+  .grid-paper {
+    background-image: linear-gradient(hsl(var(--border) / 0.48) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border) / 0.48) 1px, transparent 1px);
+    background-size: 34px 34px;
+    mask-image: linear-gradient(to bottom, black, transparent 88%);
   }
 
   /* Decorative Blob */

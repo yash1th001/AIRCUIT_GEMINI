@@ -1,7 +1,5 @@
 import Header from "@/components/Header";
 import HeroSection from "@/components/HeroSection";
-import AnalyzerSection from "@/components/AnalyzerSection";
-import ResumeGuideSection from "@/components/ResumeGuideSection";
 import Footer from "@/components/Footer";
 
 const Index = () => {
@@ -10,8 +8,6 @@ const Index = () => {
       <Header />
       <main>
         <HeroSection />
-        <AnalyzerSection />
-        <ResumeGuideSection />
       </main>
       <Footer />
     </div>

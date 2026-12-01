@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { Link } from "react-router-dom";
+import { BarChart3, Loader2, LogOut, User } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { Button } from "@/components/ui/button";
 import {
@@ -8,18 +9,22 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { User, LogOut, Loader2 } from "lucide-react";
-import AuthModal from "./AuthModal";
 import ProfileSettingsDialog from "@/components/profile/ProfileSettingsDialog";
+import { toast } from "@/hooks/use-toast";
 
 const UserMenu = () => {
   const { user, isLoading, signOut } = useAuth();
-  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  const [authView, setAuthView] = useState<"login" | "signup">("login");
+  const handleSignOut = async () => {
+    try {
+      await signOut();
+    } catch (error) {
+      toast({ title: "Sign out failed", description: error instanceof Error ? error.message : "Please try again.", variant: "destructive" });
+    }
+  };
 
   if (isLoading) {
     return (
-      <Button variant="ghost" size="icon" disabled>
+      <Button variant="ghost" size="icon" disabled aria-label="Loading account">
         <Loader2 className="h-4 w-4 animate-spin" />
       </Button>
     );
@@ -27,56 +32,37 @@ const UserMenu = () => {
 
   if (!user) {
     return (
-      <>
-        <div className="flex gap-2">
-          <Button variant="ghost" onClick={() => {
-            setAuthView("login");
-            setIsAuthModalOpen(true);
-          }}>
-            <User className="h-4 w-4 mr-2" />
-            Sign In
-          </Button>
-          <Button onClick={() => {
-            setAuthView("signup");
-            setIsAuthModalOpen(true);
-          }}>
-            Sign Up
-          </Button>
-        </div>
-        <AuthModal
-          isOpen={isAuthModalOpen}
-          onClose={() => setIsAuthModalOpen(false)}
-          defaultView={authView}
-        />
-      </>
+      <Link to="/auth" className="px-2 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground">
+        Sign in
+      </Link>
     );
   }
 
+  const initial = user.email.charAt(0).toUpperCase();
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" className="gap-2">
-          <div className="h-6 w-6 rounded-full bg-primary/10 flex items-center justify-center">
-            <User className="h-3.5 w-3.5 text-primary" />
-          </div>
-          <span className="max-w-[120px] truncate text-sm">
-            {user.email?.split("@")[0]}
+        <Button variant="ghost" size="icon" className="rounded-full" aria-label="Open account menu">
+          <span className="flex h-9 w-9 items-center justify-center rounded-full bg-primary/15 text-sm font-semibold text-primary">
+            {initial || <User className="h-4 w-4" />}
           </span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-56">
-        <div className="px-2 py-1.5">
-          <p className="text-sm font-medium">{user.email}</p>
-          <p className="text-xs text-muted-foreground">Signed in</p>
+        <div className="px-2 py-2">
+          <p className="truncate text-sm font-medium">{user.email}</p>
+          <p className="text-xs text-muted-foreground">Your workspace</p>
         </div>
         <DropdownMenuSeparator />
+        <DropdownMenuItem asChild>
+          <Link to="/" className="flex w-full items-center"><BarChart3 className="mr-2 h-4 w-4" />Dashboard</Link>
+        </DropdownMenuItem>
         <DropdownMenuItem asChild>
           <ProfileSettingsDialog />
         </DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={signOut} className="text-destructive">
-          <LogOut className="h-4 w-4 mr-2" />
-          Sign Out
+        <DropdownMenuItem onClick={() => void handleSignOut()} className="text-destructive focus:text-destructive">
+          <LogOut className="mr-2 h-4 w-4" />Sign out
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

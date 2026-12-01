@@ -22,7 +22,7 @@ interface ResumeLine {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const SECTION_KEYWORDS = new Set([
-  'objective', 'summary', 'professional summary', 'career objective',
+  'objective', 'summary', 'profile summary', 'professional summary', 'career objective',
   'education', 'academic background', 'academic qualifications',
   'experience', 'work experience', 'professional experience', 'internship', 'internships', 'employment',
   'projects', 'project', 'personal projects', 'key projects', 'academic projects',
@@ -55,12 +55,8 @@ function normaliseResumeText(raw: string): string {
   let text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
   // 2. Detect flat blob: split on \n and count non-empty lines
-  const existingLines = text.split('\n').filter(l => l.trim().length > 0);
-
-  if (existingLines.length >= 6) {
-    // Already properly line-broken — return as-is
-    return text;
-  }
+  // Even a multi-line extraction can contain a broken header or headings
+  // joined to their content, so continue through the repair pass below.
 
   // 3. Flat blob detected — inject line breaks before section keywords
   // Build a regex from all section keywords, sorted longest-first to avoid
@@ -73,15 +69,30 @@ function normaliseResumeText(raw: string): string {
   // Insert \n before each section keyword (case-insensitive, word boundary)
   text = text.replace(
     new RegExp(`\\s+(${kwPattern})(?=\\s|:)`, 'gi'),
-    '\n$1'
+    '\n$1\n'
+  );
+
+  // PDF extraction frequently joins the candidate name, contact details, and
+  // first section into one line. Split the header before parsing it so the
+  // renderer can preserve the standard resume hierarchy.
+  text = text.replace(
+    /^(.{2,60}?)\s+(?=(?:\+?\d[\d\s().-]{7,}|[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}))/, 
+    '$1\n'
+  );
+
+  // Keep common headings on their own line even when the source came from a
+  // compact paragraph or a PDF with lost line breaks.
+  text = text.replace(
+    /\b(Profile Summary|Professional Summary|Technical Skills|Projects|Education|Certifications|Achievements)\b(?=\s|:)/gi,
+    '\n$1\n'
   );
 
   // 4. Insert \n before bullet characters that are mid-sentence
-  text = text.replace(/\s+([•\-\*–○▪►])\s+/g, '\n$1 ');
+  text = text.replace(/\s+([•*–○▪►-])\s+/g, '\n$1 ');
 
   // 5. Insert \n before lines that look like "Month YYYY" (project/edu dates)
   text = text.replace(
-    /([\.\!])\s+((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*\d{4})/gi,
+    /([.!])\s+((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*\d{4})/gi,
     '$1\n$2'
   );
 
@@ -106,7 +117,7 @@ function parseResume(raw: string): ResumeLine[] {
   const lines = normalised
     .split('\n')
     .map(l => l.trim())
-    .filter(l => l.length > 0 && !/^[=\-]{3,}$/.test(l));
+    .filter(l => l.length > 0 && !/^[=-]{3,}$/.test(l));
 
   let nameFound = false;
   let currentSection = '';
@@ -140,8 +151,8 @@ function parseResume(raw: string): ResumeLine[] {
     }
 
     // ── 4. Bullet point ──────────────────────────────────────────────────────
-    if (/^[•\-\*–○▪►]/.test(line)) {
-      result.push({ type: 'bullet', text: line.replace(/^[•\-\*–○▪►]\s*/, '').trim() });
+    if (/^[•*–○▪►-]/.test(line)) {
+      result.push({ type: 'bullet', text: line.replace(/^[•*–○▪►-]\s*/, '').trim() });
       continue;
     }
 
@@ -168,7 +179,7 @@ function parseResume(raw: string): ResumeLine[] {
       const nextLower = next.toLowerCase().replace(/[:\-–—*]+$/g, '').trim();
       const nextIsSection = SECTION_KEYWORDS.has(nextLower);
       const nextIsDate = DATE_RE.test(next);
-      const nextIsBullet = /^[•\-\*–○▪►]/.test(next);
+      const nextIsBullet = /^[•*–○▪►-]/.test(next);
       const nextIsContact = CONTACT_RE.test(next);
 
       if (

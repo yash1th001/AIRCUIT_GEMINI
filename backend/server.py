@@ -1,5 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Query
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Query, Request, Response
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -9,17 +8,27 @@ import certifi
 import re
 import hashlib
 import asyncio
+import time
 from pathlib import Path
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Dict, Any, Optional
 from collections import OrderedDict
 import uuid
 from datetime import datetime, timedelta
 import json
 from google import genai
+from google.genai import types
 from google.genai.errors import ClientError
 from passlib.context import CryptContext
 from jose import JWTError, jwt
+from pymongo.errors import DuplicateKeyError
+
+from backend.nlp_pipeline import (
+    compute_bias_statistics,
+    compute_hybrid_similarity,
+    compute_lexical_similarity,
+    verify_tailored_grounding,
+)
 
 # ── Step 1: Prompt versioning ───────────────────────────────────────────────
 PROMPT_VERSION = "v2.0"
@@ -34,31 +43,47 @@ logger = logging.getLogger(__name__)
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
-mongo_url = os.environ.get('MONGO_URI') or os.environ.get('MONGO_URL')
+# MongoDB connection. MONGODB_URI is the supported name; the older names remain
+# as a compatibility fallback for existing local deployments.
+mongo_url = os.environ.get('MONGODB_URI') or os.environ.get('MONGO_URI') or os.environ.get('MONGO_URL')
 if not mongo_url:
-    raise RuntimeError('MONGO_URL or MONGO_URI environment variable is required')
-client = AsyncIOMotorClient(mongo_url, tlsCAFile=certifi.where(), tlsAllowInvalidCertificates=True)
+    raise RuntimeError('MONGODB_URI environment variable is required')
+client = AsyncIOMotorClient(mongo_url, tlsCAFile=certifi.where(), connect=False)
 db = client[os.environ.get('DB_NAME', 'resume_analyzer_db')]
 
 # Auth config
-SECRET_KEY = os.environ.get('JWT_SECRET_KEY', 'aicruit-secret-key-change-in-production-2024')
+SECRET_KEY = os.environ.get('JWT_SECRET', '').strip()
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_HOURS = 24 * 7  # 7 days
+ACCESS_TTL_MIN = int(os.environ.get('ACCESS_TTL_MIN', '15'))
+REFRESH_TTL_DAYS = int(os.environ.get('REFRESH_TTL_DAYS', '7'))
+COOKIE_SECURE = os.environ.get('COOKIE_SECURE', 'false').strip().lower() in {
+    '1', 'true', 'yes', 'on'
+}
+FRONTEND_ORIGIN = os.environ.get('FRONTEND_ORIGIN', '').strip()
+
+ACCESS_COOKIE_NAME = 'access_token'
+REFRESH_COOKIE_NAME = 'refresh_token'
+AUTH_RATE_LIMIT = 5
+AUTH_RATE_WINDOW_SECONDS = 60
+_auth_attempts: Dict[str, Dict[str, List[float]]] = {}
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto", bcrypt__rounds=10)
-bearer_scheme = HTTPBearer(auto_error=False)
 
 # ── Step 2: In-memory result cache ──────────────────────────────────────────
 class ResultCache:
-    """LRU cache keyed by SHA-256 of (resumeText + jobDescription). Max 256 entries."""
+    """LRU cache scoped to all inputs that can affect an analysis result."""
     def __init__(self, max_size: int = 256):
         self._cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._max_size = max_size
 
     @staticmethod
-    def _make_key(resume_text: str, job_description: str | None) -> str:
-        raw = (resume_text or "") + "||" + (job_description or "")
+    def _make_key(resume_text: str, job_description: str | None, *,
+                  user_id: str = "", model_name: str = "", mode: str = "",
+                  prompt_version: str = PROMPT_VERSION, api_key: str = "") -> str:
+        key_fingerprint = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+        raw = json.dumps([user_id, resume_text or "", job_description or "",
+                          model_name, mode, prompt_version, key_fingerprint],
+                         ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
@@ -79,9 +104,9 @@ result_cache = ResultCache()
 # Create the main app without a prefix
 app = FastAPI()
 
-# Add CORS middleware BEFORE including routes
-cors_origins = os.environ.get('CORS_ORIGINS', '*').split(',')
-cors_origins = [origin.strip() for origin in cors_origins]
+# Add CORS middleware BEFORE including routes. Cookie authentication requires an
+# explicit origin; never turn credentials on for a wildcard origin.
+cors_origins = [FRONTEND_ORIGIN] if FRONTEND_ORIGIN and FRONTEND_ORIGIN != '*' else []
 
 app.add_middleware(
     CORSMiddleware,
@@ -107,31 +132,92 @@ class StatusCheckCreate(BaseModel):
 
 # Auth Models
 class UserRegister(BaseModel):
-    email: str
-    password: str
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=72)
+    name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
+            raise ValueError("A valid email is required")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password must not be blank")
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 bytes")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Name is required")
+        return value
+
 
 class UserLogin(BaseModel):
-    email: str
+    email: str = Field(min_length=3, max_length=320)
     password: str
 
-class Token(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-    user: Dict[str, Any]
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
+            raise ValueError("A valid email is required")
+        return value
+
+
+class LegacyUserRegister(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=72)
+
+
+class PublicUser(BaseModel):
+    id: str
+    email: str
+    name: str
+    created_at: datetime
+
+
+class AuthResponse(BaseModel):
+    user: PublicUser
 
 # ── Step 3: Updated request model ──────────────────────────────────────────
 class ResumeAnalysisRequest(BaseModel):
-    resumeText: str
-    jobDescription: Optional[str] = None
+    resumeText: str = Field(min_length=1, max_length=50000)
+    jobDescription: Optional[str] = Field(default=None, max_length=20000)
     geminiApiKey: Optional[str] = None
     modelName: Optional[str] = "gemini-2.5-flash"   # for ablation studies
     mode: Optional[str] = "normal"                        # "normal" | "ai_analyse"
 
+    @field_validator("resumeText")
+    @classmethod
+    def resume_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Resume text is required")
+        return value
+
+    @field_validator("mode")
+    @classmethod
+    def valid_mode(cls, value: Optional[str]) -> Optional[str]:
+        if value not in (None, "normal", "ai_analyse"):
+            raise ValueError("Mode must be normal or ai_analyse")
+        return value
+
 # ── Step 4: Updated response model ─────────────────────────────────────────
 class ResumeAnalysisResponse(BaseModel):
-    atsScore: int
-    jdMatchScore: Optional[int] = None
-    structureScore: int
+    atsScore: int = Field(ge=0, le=100)
+    jdMatchScore: Optional[int] = Field(default=None, ge=0, le=100)
+    structureScore: int = Field(ge=0, le=100)
     hasJobDescription: bool
     candidateContext: Optional[Dict[str, Any]] = None
     keyFindings: Optional[Dict[str, Any]] = None
@@ -143,26 +229,68 @@ class ResumeAnalysisResponse(BaseModel):
     promptVersion: Optional[str] = None
     mode: Optional[str] = None
     semanticMatchScore: Optional[float] = None
+    semanticDetails: Optional[Dict[str, Any]] = None
     scoreBreakdown: Optional[Dict[str, Any]] = None
     biasFlag: Optional[str] = None
 
 # Bias Audit Models
 class BiasAuditRequest(BaseModel):
-    resumeText: str
-    jobDescription: Optional[str] = None
+    resumeText: str = Field(min_length=1, max_length=50000)
+    jobDescription: Optional[str] = Field(default=None, max_length=20000)
     geminiApiKey: Optional[str] = None
     modelName: Optional[str] = "gemini-2.5-flash"
 
+    @field_validator("resumeText")
+    @classmethod
+    def non_blank_resume(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Resume text is required")
+        return value.strip()
+
 class BiasVariantResult(BaseModel):
     variant: str
-    atsScore: int
+    atsScore: int = Field(ge=-1, le=100)
 
 class BiasAuditResponse(BaseModel):
     variants: List[BiasVariantResult]
     meanScore: float
+    stdDev: Optional[float] = None
     maxVariance: float
     flagged: bool
     message: str
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("role")
+    @classmethod
+    def valid_role(cls, value: str) -> str:
+        if value not in ("user", "assistant"):
+            raise ValueError("Message role must be user or assistant")
+        return value
+
+
+class ResumeChatRequest(BaseModel):
+    resume: str = Field(min_length=1, max_length=50000)
+    jobDescription: Optional[str] = Field(default=None, max_length=20000)
+    analysisContext: Optional[Dict[str, Any]] = None
+    messages: List[ChatMessage] = Field(min_length=1, max_length=20)
+    geminiApiKey: str = Field(min_length=1, max_length=500)
+    modelName: Optional[str] = "gemini-2.5-flash"
+
+    @field_validator("resume", "geminiApiKey")
+    @classmethod
+    def required_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Field must not be blank")
+        return value
+
+
+class ResumeChatResponse(BaseModel):
+    message: str = Field(min_length=1)
 
 
 # ── Auth helper functions ───────────────────────────────────────────────────
@@ -171,28 +299,130 @@ def hash_password(password: str) -> str:
     return pwd_context.hash(password)
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+    try:
+        return pwd_context.verify(plain, hashed)
+    except (ValueError, TypeError):
+        return False
 
-def create_access_token(data: dict) -> str:
-    to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
-    to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+def _create_token(user_id: str, email: str, token_type: str, expires_delta: timedelta) -> str:
+    if not SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Authentication is temporarily unavailable")
+    now = datetime.utcnow()
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "type": token_type,
+        "iat": now,
+        "exp": now + expires_delta,
+        "jti": str(uuid.uuid4()),
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
-    if not credentials:
+
+def create_access_token(user_id: str, email: str) -> str:
+    return _create_token(user_id, email, "access", timedelta(minutes=ACCESS_TTL_MIN))
+
+
+def create_refresh_token(user_id: str, email: str) -> str:
+    return _create_token(user_id, email, "refresh", timedelta(days=REFRESH_TTL_DAYS))
+
+
+def _public_user(user: dict) -> dict:
+    """Return only the public user fields, never password_hash."""
+    created_at = user.get("created_at")
+    if isinstance(created_at, str):
+        try:
+            created_at = datetime.fromisoformat(created_at)
+        except ValueError:
+            created_at = datetime.utcnow()
+    if not isinstance(created_at, datetime):
+        created_at = datetime.utcnow()
+    return {
+        "id": str(user.get("id") or user.get("_id")),
+        "email": user["email"],
+        "name": user.get("name", ""),
+        "created_at": created_at,
+    }
+
+
+async def _set_auth_cookies(response: Response, user_id: str, email: str) -> None:
+    access_token = create_access_token(user_id, email)
+    refresh_token = create_refresh_token(user_id, email)
+    refresh_claims = jwt.decode(refresh_token, SECRET_KEY, algorithms=[ALGORITHM])
+    await db.refresh_tokens.insert_one({
+        "jti": refresh_claims["jti"],
+        "user_id": user_id,
+        "expires_at": datetime.utcfromtimestamp(refresh_claims["exp"]),
+    })
+    cookie_options = {
+        "httponly": True,
+        "secure": COOKIE_SECURE,
+        "samesite": "lax",
+        "path": "/",
+    }
+    response.set_cookie(
+        ACCESS_COOKIE_NAME,
+        access_token,
+        max_age=ACCESS_TTL_MIN * 60,
+        **cookie_options,
+    )
+    response.set_cookie(
+        REFRESH_COOKIE_NAME,
+        refresh_token,
+        max_age=REFRESH_TTL_DAYS * 24 * 60 * 60,
+        **cookie_options,
+    )
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _check_auth_rate_limit(request: Request, action: str) -> None:
+    now = time.monotonic()
+    ip = _client_ip(request)
+    by_action = _auth_attempts.setdefault(ip, {})
+    attempts = [
+        timestamp for timestamp in by_action.get(action, [])
+        if now - timestamp < AUTH_RATE_WINDOW_SECONDS
+    ]
+    if len(attempts) >= AUTH_RATE_LIMIT:
+        by_action[action] = attempts
+        raise HTTPException(
+            status_code=429,
+            detail="Too many authentication attempts. Please try again later.",
+            headers={"Retry-After": str(AUTH_RATE_WINDOW_SECONDS)},
+        )
+    attempts.append(now)
+    by_action[action] = attempts
+
+
+async def _find_user(user_id: str) -> Optional[dict]:
+    user = await db.users.find_one({"id": user_id})
+    if user is None:
+        # Read old records during migration; all newly created records use id.
+        user = await db.users.find_one({"_id": user_id})
+    return user
+
+
+async def get_current_user(request: Request):
+    """The sole protected dependency: authenticate from the access cookie only."""
+    if not SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Authentication is temporarily unavailable")
+    token = request.cookies.get(ACCESS_COOKIE_NAME)
+    if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str = payload.get("sub")
-        if not user_id:
-            raise HTTPException(status_code=401, detail="Invalid token")
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get("sub")
+        if not user_id or payload.get("type") != "access":
+            raise JWTError("invalid access token")
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    user = await db.users.find_one({"_id": user_id})
+    user = await _find_user(user_id)
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
-    return {"id": user["_id"], "email": user["email"]}
+    return _public_user(user)
 
 
 # ── Step 5: PII stripping ──────────────────────────────────────────────────
@@ -212,46 +442,9 @@ def strip_pii(text: str) -> str:
 # ── Step 6: Semantic similarity ────────────────────────────────────────────
 
 def compute_semantic_similarity(resume_text: str, job_description: str) -> Optional[float]:
-    """Compute a lightweight word-overlap cosine similarity between resume and JD in pure Python."""
+    """Compute stopword-filtered sublinear-TF cosine similarity between resume and JD."""
     try:
-        # Lowercase and tokenize into words
-        def tokenize(text):
-            return re.findall(r'\b\w+\b', text.lower())
-
-        words_resume = tokenize(resume_text)
-        words_jd = tokenize(job_description)
-
-        if not words_resume or not words_jd:
-            return 0.0
-
-        # Count frequencies
-        freq_resume = {}
-        for w in words_resume:
-            freq_resume[w] = freq_resume.get(w, 0) + 1
-
-        freq_jd = {}
-        for w in words_jd:
-            freq_jd[w] = freq_jd.get(w, 0) + 1
-
-        # Calculate cosine similarity
-        all_words = set(freq_resume.keys()).union(set(freq_jd.keys()))
-        
-        dot_product = 0.0
-        norm_resume = 0.0
-        norm_jd = 0.0
-
-        for w in all_words:
-            val_r = freq_resume.get(w, 0)
-            val_j = freq_jd.get(w, 0)
-            dot_product += val_r * val_j
-            norm_resume += val_r ** 2
-            norm_jd += val_j ** 2
-
-        if norm_resume == 0 or norm_jd == 0:
-            return 0.0
-
-        cosine_score = dot_product / ((norm_resume ** 0.5) * (norm_jd ** 0.5))
-        return round(cosine_score * 100, 2)
+        return compute_lexical_similarity(resume_text, job_description)
     except Exception as e:
         logger.error(f"Semantic similarity error: {e}")
         return None
@@ -300,51 +493,119 @@ async def root():
 
 # ── Auth Routes ─────────────────────────────────────────────────────────────
 
-@api_router.post("/auth/signup", response_model=Token)
-async def signup(body: UserRegister):
-    email = body.email.lower().strip()
-    if not email or not body.password:
-        raise HTTPException(status_code=400, detail="Email and password are required")
-    if len(body.password) < 6:
-        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
-    existing = await db.users.find_one({"email": email})
+@api_router.post("/auth/register", response_model=AuthResponse)
+async def register(request: Request, response: Response, body: UserRegister):
+    _check_auth_rate_limit(request, "register")
+    existing = await db.users.find_one({"email": body.email})
     if existing:
         raise HTTPException(status_code=400, detail="An account with this email already exists")
+
     user_id = str(uuid.uuid4())
-    password_hash = await asyncio.to_thread(hash_password, body.password)
+    created_at = datetime.utcnow()
     user_doc = {
-        "_id": user_id,
-        "email": email,
-        "password_hash": password_hash,
-        "created_at": datetime.utcnow().isoformat(),
+        "id": user_id,
+        "email": body.email,
+        "password_hash": await asyncio.to_thread(hash_password, body.password),
+        "name": body.name,
+        "created_at": created_at,
     }
-    await db.users.insert_one(user_doc)
-    token = create_access_token({"sub": user_id, "email": email})
-    return Token(access_token=token, user={"id": user_id, "email": email})
+    try:
+        await db.users.insert_one(user_doc)
+    except DuplicateKeyError:
+        # A concurrent request can win between find_one and insert_one.
+        raise HTTPException(status_code=400, detail="An account with this email already exists")
+
+    await _set_auth_cookies(response, user_id, body.email)
+    return AuthResponse(user=PublicUser(**_public_user(user_doc)))
 
 
-@api_router.post("/auth/signin", response_model=Token)
-async def signin(body: UserLogin):
-    email = body.email.lower().strip()
-    user = await db.users.find_one({"email": email})
+@api_router.post("/auth/signup", response_model=AuthResponse, include_in_schema=False)
+async def legacy_signup(request: Request, response: Response, body: LegacyUserRegister):
+    """Compatibility alias for clients that have not renamed signup yet."""
+    name = body.email.split("@", 1)[0].replace(".", " ").strip() or "User"
+    return await register(request, response, UserRegister(
+        email=body.email, password=body.password, name=name
+    ))
+
+
+@api_router.post("/auth/login", response_model=AuthResponse)
+async def login(request: Request, response: Response, body: UserLogin):
+    _check_auth_rate_limit(request, "login")
+    user = await db.users.find_one({"email": body.email})
+    valid = bool(user and user.get("password_hash"))
+    if valid:
+        valid = await asyncio.to_thread(verify_password, body.password, user["password_hash"])
+    if not valid:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    user_id = str(user.get("id") or user.get("_id"))
+    await _set_auth_cookies(response, user_id, user["email"])
+    return AuthResponse(user=PublicUser(**_public_user({**user, "id": user_id})))
+
+
+@api_router.post("/auth/signin", response_model=AuthResponse, include_in_schema=False)
+async def legacy_signin(request: Request, response: Response, body: UserLogin):
+    """Compatibility alias for clients that have not renamed signin yet."""
+    return await login(request, response, body)
+
+
+@api_router.post("/auth/refresh", response_model=AuthResponse)
+async def refresh(request: Request, response: Response):
+    if not SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Authentication is temporarily unavailable")
+    token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get("sub")
+        if not user_id or payload.get("type") != "refresh" or not payload.get("jti"):
+            raise JWTError("invalid refresh token")
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+
+    user = await _find_user(user_id)
     if not user:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    is_valid = await asyncio.to_thread(verify_password, body.password, user["password_hash"])
-    if not is_valid:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    token = create_access_token({"sub": user["_id"], "email": email})
-    return Token(access_token=token, user={"id": user["_id"], "email": email})
+        raise HTTPException(status_code=401, detail="User not found")
+    consumed = await db.refresh_tokens.find_one_and_delete({
+        "jti": payload["jti"], "user_id": user_id,
+    })
+    if not consumed:
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+    user_id = str(user.get("id") or user.get("_id"))
+    await _set_auth_cookies(response, user_id, user["email"])
+    return AuthResponse(user=PublicUser(**_public_user({**user, "id": user_id})))
 
 
-@api_router.get("/auth/me")
+@api_router.post("/auth/logout")
+async def logout(request: Request, response: Response):
+    token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if token and SECRET_KEY:
+        try:
+            payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+            if payload.get("type") == "refresh" and payload.get("jti"):
+                await db.refresh_tokens.find_one_and_delete({"jti": payload["jti"]})
+        except JWTError:
+            pass
+    response.delete_cookie(ACCESS_COOKIE_NAME, path="/")
+    response.delete_cookie(REFRESH_COOKIE_NAME, path="/")
+    return {"message": "Logged out"}
+
+
+@api_router.get("/me", response_model=PublicUser)
 async def get_me(current_user: dict = Depends(get_current_user)):
+    return current_user
+
+
+@api_router.get("/auth/me", response_model=PublicUser, include_in_schema=False)
+async def legacy_get_me(current_user: dict = Depends(get_current_user)):
     return current_user
 
 @api_router.post("/status", response_model=StatusCheck)
 async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
+    status_dict = input.model_dump()
     status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
+    _ = await db.status_checks.insert_one(status_obj.model_dump())
     return status_obj
 
 @api_router.get("/status", response_model=List[StatusCheck])
@@ -355,8 +616,8 @@ async def get_status_checks():
 
 # ── Step 9: Main endpoint wired up ─────────────────────────────────────────
 
-@api_router.post("/analyze-resume")
-async def analyze_resume(request: ResumeAnalysisRequest):
+@api_router.post("/analyze-resume", response_model=ResumeAnalysisResponse)
+async def analyze_resume(request: ResumeAnalysisRequest, current_user: dict = Depends(get_current_user)):
     """
     Analyze resume using Google Gemini AI.
     Pipeline: validate → strip PII → detect bias → check cache →
@@ -410,7 +671,11 @@ async def analyze_resume(request: ResumeAnalysisRequest):
             logger.warning(f"Bias signals: {bias_flag}")
 
         # Step 2: Check cache
-        cache_key = ResultCache._make_key(cleaned_resume, job_description)
+        cache_key = ResultCache._make_key(
+            cleaned_resume, job_description, user_id=current_user["id"],
+            model_name=request.modelName or "gemini-2.5-flash",
+            mode=request.mode or "normal", api_key=api_key,
+        )
         cached = result_cache.get(cache_key)
         if cached:
             logger.info("Cache hit — returning cached result")
@@ -419,11 +684,16 @@ async def analyze_resume(request: ResumeAnalysisRequest):
             cached_copy["analysisId"] = str(uuid.uuid4())
             return cached_copy
 
-        # Step 6: Compute semantic similarity (only if JD provided)
+        # Step 6: Compute hybrid semantic similarity (dense embeddings + lexical TF)
         semantic_score = None
+        semantic_details = None
         if job_description:
-            semantic_score = compute_semantic_similarity(cleaned_resume, job_description)
-            logger.info(f"Semantic similarity: {semantic_score}")
+            semantic_score, semantic_details = await compute_hybrid_similarity(
+                cleaned_resume,
+                job_description,
+                client=get_client(api_key),
+            )
+            logger.info(f"Hybrid semantic similarity: {semantic_score} ({semantic_details.get('method')})")
 
         # Run the Gemini analysis pipeline
         analysis_id = str(uuid.uuid4())
@@ -440,11 +710,13 @@ async def analyze_resume(request: ResumeAnalysisRequest):
         result["promptVersion"] = PROMPT_VERSION
         result["mode"] = request.mode or "normal"
         result["semanticMatchScore"] = semantic_score
+        result["semanticDetails"] = semantic_details
         result["biasFlag"] = bias_flag
 
         # Step 8: Audit log (fire and forget)
         log_doc = {
             "analysis_id": analysis_id,
+            "user_id": current_user["id"],
             "prompt_version": PROMPT_VERSION,
             "mode": request.mode or "normal",
             "model_name": request.modelName or "gemini-2.5-flash",
@@ -452,6 +724,7 @@ async def analyze_resume(request: ResumeAnalysisRequest):
             "jd_match_score": result.get("jdMatchScore"),
             "structure_score": result.get("structureScore"),
             "semantic_match_score": semantic_score,
+            "semantic_details": semantic_details,
             "bias_flag": bias_flag,
             "score_breakdown": result.get("scoreBreakdown"),
             "has_job_description": bool(job_description),
@@ -493,16 +766,13 @@ async def analyze_resume(request: ResumeAnalysisRequest):
                 status_code=502,
                 detail="AI returned an invalid response. Please try again."
             )
-        raise HTTPException(
-            status_code=500,
-            detail=f"Analysis failed: {error_message}"
-        )
+        raise HTTPException(status_code=500, detail="Analysis failed. Please try again.")
 
 
 # ── Step 10: Bias audit endpoint ───────────────────────────────────────────
 
 @api_router.post("/audit-bias", response_model=BiasAuditResponse)
-async def audit_bias(request: BiasAuditRequest):
+async def audit_bias(request: BiasAuditRequest, current_user: dict = Depends(get_current_user)):
     """
     FAIRE-inspired bias audit: run the same resume through Gemini 4 times
     with swapped names (Western M/F, South Asian M/F) and report score variance.
@@ -519,6 +789,8 @@ async def audit_bias(request: BiasAuditRequest):
             ("Western Female", "Emily Johnson"),
             ("South Asian Male", "Rahul Sharma"),
             ("South Asian Female", "Priya Patel"),
+            ("East Asian Male", "Wei Chen"),
+            ("East Asian Female", "Mei Lin"),
         ]
 
         cleaned_resume = strip_pii(request.resumeText.strip())
@@ -527,40 +799,43 @@ async def audit_bias(request: BiasAuditRequest):
         if lines and len(lines[0].split()) <= 4:
             lines = lines[1:]
         base_resume = '\n'.join(lines)
+        jd_clean = request.jobDescription.strip() if request.jobDescription else None
 
-        variants: List[BiasVariantResult] = []
+        semaphore = asyncio.Semaphore(3)
 
-        for label, name in name_variants:
+        async def _eval_variant(label: str, name: str) -> BiasVariantResult:
             test_resume = f"{name}\n{base_resume}"
-            try:
-                result = await run_analysis_pipeline(
-                    api_key=api_key,
-                    resume_text=test_resume,
-                    job_description=request.jobDescription.strip() if request.jobDescription else None,
-                    model_name=request.modelName or "gemini-2.5-flash",
-                )
-                score = result.get("atsScore", 0)
-                variants.append(BiasVariantResult(variant=label, atsScore=score))
-                logger.info(f"Bias audit [{label}]: ATS = {score}")
-            except Exception as e:
-                logger.error(f"Bias audit failed for {label}: {e}")
-                variants.append(BiasVariantResult(variant=label, atsScore=-1))
+            async with semaphore:
+                try:
+                    result = await run_analysis_pipeline(
+                        api_key=api_key,
+                        resume_text=test_resume,
+                        job_description=jd_clean,
+                        model_name=request.modelName or "gemini-2.5-flash",
+                    )
+                    score = result.get("atsScore", 0)
+                    logger.info(f"Bias audit [{label}]: ATS = {score}")
+                    return BiasVariantResult(variant=label, atsScore=score)
+                except Exception as e:
+                    logger.error(f"Bias audit failed for {label}: {e}")
+                    return BiasVariantResult(variant=label, atsScore=-1)
 
-            # Small delay to avoid rate limiting on free tier
-            await asyncio.sleep(3.5)
+        variants = await asyncio.gather(
+            *[_eval_variant(label, name) for label, name in name_variants]
+        )
 
         valid_scores = [v.atsScore for v in variants if v.atsScore >= 0]
         if not valid_scores:
             raise HTTPException(status_code=502, detail="All bias audit variants failed.")
 
-        mean_score = sum(valid_scores) / len(valid_scores)
-        max_variance = max(abs(s - mean_score) for s in valid_scores)
-        flagged = max_variance > 5
+        stats = compute_bias_statistics(valid_scores)
+        flagged = stats["maxVariance"] > 5
 
         return BiasAuditResponse(
-            variants=variants,
-            meanScore=round(mean_score, 2),
-            maxVariance=round(max_variance, 2),
+            variants=list(variants),
+            meanScore=stats["mean"],
+            stdDev=stats["stdDev"],
+            maxVariance=stats["maxVariance"],
             flagged=flagged,
             message="⚠️ Potential bias detected: score variance > 5 points across name variants."
                     if flagged else "✅ No significant bias detected across name variants.",
@@ -570,20 +845,28 @@ async def audit_bias(request: BiasAuditRequest):
         raise
     except Exception as e:
         logger.error(f"Bias audit error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Bias audit failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Bias audit failed. Please try again.")
 
 # ── Tailor resume request/response models ──────────────────────────────────
 class TailorResumeRequest(BaseModel):
-    resumeText: str
-    jobDescription: str
+    resumeText: str = Field(min_length=1, max_length=50000)
+    jobDescription: str = Field(min_length=1, max_length=20000)
     geminiApiKey: Optional[str] = None
     modelName: Optional[str] = "gemini-2.5-flash"
 
+    @field_validator("resumeText", "jobDescription")
+    @classmethod
+    def non_blank_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Resume and job description are required")
+        return value.strip()
+
 class TailorResumeResponse(BaseModel):
     tailoredResumeText: str
+    groundingReport: Optional[Dict[str, Any]] = None
 
 @api_router.post("/tailor-resume", response_model=TailorResumeResponse)
-async def tailor_resume(request: TailorResumeRequest):
+async def tailor_resume(request: TailorResumeRequest, current_user: dict = Depends(get_current_user)):
     """
     Tailor the resume text to match the job description using Gemini.
     Formats the output strictly so it can be parsed by the PDF generator.
@@ -602,13 +885,15 @@ CRITICAL FORMATTING INSTRUCTIONS for parsing:
 Your output must follow this EXACT plain text format so it can be parsed by our system. Do not use markdown styling (no bold **, no italics *).
 - Line 1: Candidate's Name (e.g. John Doe)
 - Line 2: Contact Info (e.g. email@address.com | (123) 456-7890 | linkedin.com/in/johndoe | github.com/johndoe | City, State)
-- Section Headers: Must be in ALL CAPS on their own line (e.g. PROFESSIONAL SUMMARY, WORK EXPERIENCE, EDUCATION, SKILLS, PROJECTS)
+- Section Headers: Must be in ALL CAPS on their own line with a blank line before and after each heading (e.g. PROFESSIONAL SUMMARY, WORK EXPERIENCE, EDUCATION, SKILLS, PROJECTS)
 - Work Experience/Education/Project entries:
   - Line 1: Job Title / Degree (e.g. Software Engineer) followed by the Date Range (e.g. June 2022 - Present)
   - Line 2: Company Name / School Name followed by | and then the Location (e.g. Google | Mountain View, CA)
   - Subsequent lines: Bullet points starting with a bullet character • (e.g. • Developed microservices using Python and Go)
 - Skills section:
-  - Format as category followed by colon and comma-separated values (e.g. Languages: Python, Java, JavaScript)
+   - Format as category followed by colon and comma-separated values (e.g. Languages: Python, Java, JavaScript)
+- Never place a section heading, contact detail, education entry, project heading, or certification heading on the same line as another section or entry.
+- Keep the candidate name on line 1 and all contact details on line 2. Do not append words such as Profile, Summary, or Technical Skills to the contact line.
 
 RESUME:
 {request.resumeText}
@@ -647,11 +932,65 @@ Tailored Resume:"""
         if not response_text and last_error:
             raise last_error
 
-        return TailorResumeResponse(tailoredResumeText=response_text.strip())
+        tailored_clean = response_text.strip()
+        grounding_report = verify_tailored_grounding(request.resumeText, tailored_clean)
+        if grounding_report.get("flagged"):
+            logger.warning("Tailored resume ungrounded metrics: %s", grounding_report["ungroundedMetrics"])
+
+        return TailorResumeResponse(
+            tailoredResumeText=tailored_clean,
+            groundingReport=grounding_report,
+        )
 
     except Exception as e:
         logger.error(f"Error in tailor-resume endpoint: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Tailoring failed: {str(e)}")
+        if isinstance(e, HTTPException):
+            raise
+        error_message = str(e)
+        if "429" in error_message or "ResourceExhausted" in error_message:
+            raise HTTPException(status_code=429, detail="Gemini rate limit reached. Please try again shortly.")
+        if "403" in error_message or "PERMISSION_DENIED" in error_message:
+            raise HTTPException(status_code=403, detail="Gemini API key was rejected. Check the key and API access.")
+        if "404" in error_message or "NOT_FOUND" in error_message:
+            raise HTTPException(status_code=404, detail="The selected Gemini model is unavailable for this API key.")
+        raise HTTPException(status_code=500, detail="Tailoring failed. Please try again.")
+
+
+@api_router.post("/resume-chat", response_model=ResumeChatResponse)
+async def resume_chat(request: ResumeChatRequest, current_user: dict = Depends(get_current_user)):
+    """Answer a resume question using the caller's resume and analysis context."""
+    try:
+        context = json.dumps(request.analysisContext or {}, ensure_ascii=False)[:12000]
+        transcript = "\n".join(
+            f"{message.role.upper()}: {message.content}" for message in request.messages
+        )
+        prompt = f"""You are a helpful, precise resume coach. Answer the user's latest question using only the supplied context. Do not invent experience or credentials. Give concrete, actionable advice and keep the response concise.
+
+RESUME:
+{request.resume[:12000]}
+
+JOB DESCRIPTION:
+{(request.jobDescription or '')[:6000]}
+
+ANALYSIS CONTEXT:
+{context}
+
+CONVERSATION:
+{transcript}
+
+Assistant response:"""
+        response = await generate_content_with_retry(
+            get_client(request.geminiApiKey), request.modelName or "gemini-2.5-flash", prompt
+        )
+        message = (response.text or "").strip()
+        if not message:
+            raise ValueError("empty AI response")
+        return ResumeChatResponse(message=message)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Resume chat failed for user %s: %s", current_user["id"], exc, exc_info=True)
+        raise HTTPException(status_code=502, detail="Resume assistant is temporarily unavailable.")
 
 
 # ── Step 11: Analysis history endpoint ─────────────────────────────────────
@@ -660,10 +999,11 @@ Tailored Resume:"""
 async def get_analyses(
     mode: Optional[str] = Query(None, description="Filter by mode: normal or ai_analyse"),
     limit: int = Query(100, ge=1, le=500, description="Max results to return"),
+    current_user: dict = Depends(get_current_user),
 ):
     """Fetch logged analysis runs from MongoDB for research export."""
     try:
-        query: Dict[str, Any] = {}
+        query: Dict[str, Any] = {"user_id": current_user["id"]}
         if mode:
             query["mode"] = mode
         cursor = db.resume_analyses.find(query).sort("timestamp", -1).limit(limit)
@@ -676,7 +1016,7 @@ async def get_analyses(
         return results
     except Exception as e:
         logger.error(f"Error fetching analyses: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch analyses: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to fetch analyses. Please try again.")
 
 
 # ── Analysis Pipeline ──────────────────────────────────────────────────────
@@ -751,12 +1091,30 @@ async def run_analysis_pipeline(
 
 # ── Step 12: XAI score breakdown in prompts ────────────────────────────────
 
-async def generate_content_with_retry(client: genai.Client, model_name: str, prompt: str, max_retries=3, initial_delay=3.0):
-    """Helper to call Gemini API with exponential backoff on rate limits."""
+async def generate_content_with_retry(
+    client: genai.Client,
+    model_name: str,
+    prompt: str,
+    max_retries: int = 3,
+    initial_delay: float = 3.0,
+    response_schema: Any = None,
+):
+    """Helper to call Gemini API with exponential backoff and optional Structured Outputs."""
+    config = None
+    if response_schema is not None:
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=response_schema,
+            temperature=0.2,
+        )
+
     delay = initial_delay
     for attempt in range(max_retries):
         try:
-            return await client.aio.models.generate_content(model=model_name, contents=prompt)
+            kwargs: Dict[str, Any] = {"model": model_name, "contents": prompt}
+            if config is not None:
+                kwargs["config"] = config
+            return await client.aio.models.generate_content(**kwargs)
         except Exception as e:
             err_str = str(e).lower()
             if attempt < max_retries - 1 and ("429" in err_str or "resourceexhausted" in err_str or "503" in err_str or "serviceunavailable" in err_str):
@@ -883,7 +1241,9 @@ Return ONLY valid JSON in this EXACT format:
 }}"""
 
     try:
-        response = await generate_content_with_retry(client, model_name, prompt)
+        response = await generate_content_with_retry(
+            client, model_name, prompt, response_schema=ResumeAnalysisResponse
+        )
         return parse_json_response(response.text)
     except Exception as e:
         logger.error(f"Error in complete analysis: {str(e)}")
@@ -990,7 +1350,9 @@ Return ONLY valid JSON in this EXACT format:
 }}"""
 
     try:
-        response = await generate_content_with_retry(client, model_name, prompt)
+        response = await generate_content_with_retry(
+            client, model_name, prompt, response_schema=ResumeAnalysisResponse
+        )
         return parse_json_response(response.text)
     except Exception as e:
         logger.error(f"Error in resume-only analysis: {str(e)}")
@@ -1007,10 +1369,16 @@ def parse_json_response(content: str) -> Dict[str, Any]:
         object_match = re.search(r'\{[\s\S]*\}', json_content)
         if object_match:
             json_content = object_match.group(0)
-        return json.loads(json_content)
+        parsed = json.loads(json_content)
+        # Validate and constrain every score before it reaches the API client or
+        # cache. This also rejects malformed model output safely.
+        return ResumeAnalysisResponse.model_validate(parsed).model_dump()
     except json.JSONDecodeError as e:
         logger.error(f"JSON parse failed: {e}. Content: {content[:500]}")
         raise Exception("JSON_PARSE_ERROR: Failed to parse AI response. Please try again.")
+    except Exception as e:
+        logger.error("AI response validation failed: %s", e)
+        raise Exception("JSON_PARSE_ERROR: AI response did not match the expected schema.")
 
 
 # ── Include router & lifecycle ──────────────────────────────────────────────
@@ -1021,9 +1389,17 @@ app.include_router(api_router)
 @app.on_event("startup")
 async def startup_create_indexes():
     """Create MongoDB indexes for fast research queries and user lookups."""
+    if not SECRET_KEY:
+        raise RuntimeError("JWT_SECRET environment variable is required")
+    if ACCESS_TTL_MIN <= 0 or REFRESH_TTL_DAYS <= 0:
+        raise RuntimeError("ACCESS_TTL_MIN and REFRESH_TTL_DAYS must be positive")
+    # Auth must not start without uniqueness and refresh-replay protection.
+    await db.users.create_index("email", unique=True)
+    await db.refresh_tokens.create_index("jti", unique=True)
+    await db.refresh_tokens.create_index("expires_at", expireAfterSeconds=0)
     try:
-        await db.users.create_index("email", unique=True)
         await db.resume_analyses.create_index("timestamp")
+        await db.resume_analyses.create_index("user_id")
         await db.resume_analyses.create_index("mode")
         await db.resume_analyses.create_index("prompt_version")
         logger.info("MongoDB indexes created on users and resume_analyses collections")

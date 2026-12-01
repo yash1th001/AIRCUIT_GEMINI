@@ -120,8 +120,8 @@ const ApiKeyDialog = ({ isOpen, onClose, onSuccess }: ApiKeyDialogProps) => {
           </div>
 
           <div className="bg-muted/50 rounded-lg p-3 text-sm text-muted-foreground">
-            <p className="font-medium text-foreground mb-1">🔒 Secure Storage</p>
-            <p>Your API key is encrypted and stored securely. It will only be used for AI resume analysis.</p>
+            <p className="font-medium text-foreground mb-1">Local Browser Storage</p>
+            <p>Your API key is stored locally in your browser&apos;s local storage and only sent to the backend when you run an AI analysis.</p>
           </div>
         </div>
 

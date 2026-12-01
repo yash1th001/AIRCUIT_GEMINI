@@ -1,26 +1,33 @@
 // PDF Text extraction using PDF.js from CDN to avoid build issues
 
-let pdfjsLib: any = null;
+interface PdfTextItem { str: string }
+interface PdfPage { getTextContent: () => Promise<{ items: PdfTextItem[] }> }
+interface PdfDocument { numPages: number; getPage: (page: number) => Promise<PdfPage> }
+interface PdfJs {
+  GlobalWorkerOptions: { workerSrc: string };
+  getDocument: (options: { data: ArrayBuffer }) => { promise: Promise<PdfDocument> };
+}
 
-async function loadPdfJs() {
+let pdfjsLib: PdfJs | null = null;
+
+async function loadPdfJs(): Promise<PdfJs> {
   if (pdfjsLib) return pdfjsLib;
-  
-  // Load PDF.js from CDN
-  return new Promise((resolve, reject) => {
-    // Check if already loaded
-    if ((window as any).pdfjsLib) {
-      pdfjsLib = (window as any).pdfjsLib;
+
+  return new Promise<PdfJs>((resolve, reject) => {
+    const browserWindow = window as Window & { pdfjsLib?: PdfJs };
+    if (browserWindow.pdfjsLib) {
+      pdfjsLib = browserWindow.pdfjsLib;
       pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
       resolve(pdfjsLib);
       return;
     }
-    
+
     const script = document.createElement('script');
     script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
     script.async = true;
-    
+
     script.onload = () => {
-      pdfjsLib = (window as any).pdfjsLib;
+      pdfjsLib = (window as Window & { pdfjsLib?: PdfJs }).pdfjsLib ?? null;
       if (pdfjsLib) {
         pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
         resolve(pdfjsLib);
@@ -28,7 +35,7 @@ async function loadPdfJs() {
         reject(new Error('PDF.js failed to load'));
       }
     };
-    
+
     script.onerror = () => reject(new Error('Failed to load PDF.js from CDN'));
     document.head.appendChild(script);
   });
@@ -37,21 +44,17 @@ async function loadPdfJs() {
 export async function extractTextFromPDF(file: File): Promise<string> {
   try {
     const pdfjs = await loadPdfJs();
-    
     const arrayBuffer = await file.arrayBuffer();
     const pdf = await pdfjs.getDocument({ data: arrayBuffer }).promise;
-    
+
     let fullText = '';
-    
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);
       const textContent = await page.getTextContent();
-      const pageText = textContent.items
-        .map((item: any) => item.str)
-        .join(' ');
+      const pageText = textContent.items.map((item) => item.str).join(' ');
       fullText += pageText + '\n';
     }
-    
+
     return fullText.trim();
   } catch (error) {
     console.error('Error extracting text from PDF:', error);

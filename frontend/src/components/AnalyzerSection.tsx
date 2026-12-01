@@ -1,23 +1,20 @@
-import { useState, useEffect } from "react";
-import { Sparkles, Loader2, Brain, Zap, Cpu, Key, CheckCircle } from "lucide-react";
+import { useState, useEffect, useRef } from "react";
+import { Sparkles, Loader2, Brain, Cpu, Key, CheckCircle } from "lucide-react";
 import { Button } from "./ui/button";
 import { Label } from "./ui/label";
 import FileUpload from "./FileUpload";
 import TextInput from "./TextInput";
-import ResultsSection from "./ResultsSection";
-import ResumeChat from "./ResumeChat";
-import TailoredResumeSection from "./TailoredResumeSection";
 import LoginPrompt from "./LoginPrompt";
-import AnalysisHistory from "./AnalysisHistory";
-import BiasAuditSection from "./BiasAuditSection";
 import ApiKeyDialog from "./profile/ApiKeyDialog";
 import { toast } from "@/hooks/use-toast";
+import { useNavigate } from "react-router-dom";
+import { getAnalysisSession, saveAnalysisSession } from "@/lib/analysisSession";
 
 import { useAuth } from "@/hooks/use-auth";
 import { useProfile } from "@/hooks/use-profile";
 import { extractTextFromPDF, isValidPDFFile } from "@/lib/pdfParser";
 import { analyzeResumeLocally } from "@/lib/localResumeAnalyzer";
-import { getApiBaseUrl } from "@/lib/api";
+import { apiFetch, DEFAULT_GEMINI_MODEL } from "@/lib/api";
 
 export interface ScoreBreakdownItem {
   criterionName: string;
@@ -62,30 +59,33 @@ export interface AnalysisResult {
     structure?: ScoreBreakdownItem[];
   };
   biasFlag?: string;
+  priorityActions?: Array<{ priority: number; action: string; impact: string }>;
 }
 
 type AnalysisMode = "normal" | "ai";
 
 const AnalyzerSection = () => {
+  const navigate = useNavigate();
   const { user, isLoading: authLoading } = useAuth();
   const { geminiApiKey, hasApiKey, isLoading: profileLoading } = useProfile();
   const [resumeFile, setResumeFile] = useState<File | null>(null);
-  const [resumeText, setResumeText] = useState("");
-  const [jobDescription, setJobDescription] = useState("");
+  const activeSession = getAnalysisSession();
+  const [resumeText, setResumeText] = useState(activeSession?.resumeText ?? "");
+  const [jobDescription, setJobDescription] = useState(activeSession?.jobDescription ?? "");
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
-  const [results, setResults] = useState<AnalysisResult | null>(null);
   
   // Mode selection and API key dialog state
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>("normal");
   const [showApiKeyDialog, setShowApiKeyDialog] = useState(false);
   const [pendingAnalysis, setPendingAnalysis] = useState(false);
+  const handleAnalyzeRef = useRef<() => Promise<void>>(async () => {});
 
   // When API key is successfully saved and we have pending analysis, trigger it
   useEffect(() => {
     if (pendingAnalysis && hasApiKey) {
       setPendingAnalysis(false);
-      handleAnalyze();
+      void handleAnalyzeRef.current();
     }
   }, [hasApiKey, pendingAnalysis]);
 
@@ -164,13 +164,11 @@ const AnalyzerSection = () => {
         });
       } else {
         // AI-powered analysis using Gemini via backend API
-        const backendUrl = getApiBaseUrl();
-        
-        const requestBody: any = {
+        const requestBody: Record<string, string | null> = {
           resumeText: finalResumeText,
           jobDescription: jobDescription.trim() || null,
           mode: "ai_analyse",
-          modelName: "gemini-1.5-flash",
+          modelName: DEFAULT_GEMINI_MODEL,
         };
 
         // If user has provided their own Gemini API key, use it
@@ -180,7 +178,7 @@ const AnalyzerSection = () => {
           throw new Error("Gemini API key is required for AI analysis.");
         }
 
-        const response = await fetch(`${backendUrl || "/api"}/analyze-resume`, {
+        const response = await apiFetch("/analyze-resume", {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -212,12 +210,17 @@ const AnalyzerSection = () => {
         });
       }
 
-      setResults(analysisResult);
+      saveAnalysisSession({
+        results: analysisResult,
+        resumeText: finalResumeText,
+        jobDescription: jobDescription.trim(),
+      });
 
       // Save to database
       if (user) {
         await saveAnalysisToHistory(finalResumeText, analysisResult);
       }
+      navigate("/results");
 
     } catch (error) {
       console.error("Analysis failed:", error);
@@ -230,6 +233,8 @@ const AnalyzerSection = () => {
       setIsAnalyzing(false);
     }
   };
+
+  handleAnalyzeRef.current = handleAnalyze;
 
   const saveAnalysisToHistory = async (resumeTextToSave: string, analysisResult: AnalysisResult) => {
     try {
@@ -256,19 +261,6 @@ const AnalyzerSection = () => {
     }
   };
 
-  const resetAnalysis = () => {
-    setResults(null);
-    setResumeFile(null);
-    setResumeText("");
-    setJobDescription("");
-  };
-
-  const handleLoadAnalysis = (result: AnalysisResult, loadedResumeText: string, loadedJobDescription: string) => {
-    setResults(result);
-    setResumeText(loadedResumeText);
-    setJobDescription(loadedJobDescription);
-  };
-
   // Show loading state while checking auth or profile
   if (authLoading || profileLoading) {
     return (
@@ -283,23 +275,12 @@ const AnalyzerSection = () => {
   // Show login prompt if not authenticated
   if (!user) {
     return (
-      <section id="analyzer" className="py-16 lg:py-24 relative overflow-hidden">
-        <div className="absolute inset-0 -z-10">
-          <div className="absolute top-1/2 left-0 w-72 h-72 bg-primary/5 rounded-full blur-3xl" />
-          <div className="absolute bottom-0 right-0 w-96 h-96 bg-accent/5 rounded-full blur-3xl" />
-        </div>
+      <section id="analyzer" className="py-16 lg:py-24">
         <div className="container mx-auto px-4">
-          <div className="max-w-3xl mx-auto text-center mb-12 animate-fade-in">
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-primary/10 text-primary text-xs font-medium mb-4">
-              <Brain className="w-3.5 h-3.5" />
-              Resume Analysis
-            </div>
-            <h2 className="font-display text-3xl md:text-4xl font-bold text-foreground mb-4">
-              Resume Analyzer
-            </h2>
-            <p className="text-muted-foreground text-lg">
-              Sign in to analyze your resume and track your progress.
-            </p>
+          <div className="mx-auto mb-12 max-w-3xl border-b border-border pb-8">
+            <div className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.14em] text-primary"><Brain className="h-4 w-4" />Resume analysis</div>
+            <h2 className="text-3xl font-semibold tracking-tight md:text-4xl">Resume Analyzer</h2>
+            <p className="mt-3 max-w-xl text-base leading-7 text-muted-foreground">Sign in to review your resume, understand what is working, and keep a record of each version.</p>
           </div>
           <LoginPrompt />
         </div>
@@ -308,50 +289,34 @@ const AnalyzerSection = () => {
   }
 
   return (
-    <section id="analyzer" className="py-16 lg:py-24 relative overflow-hidden">
-      {/* Background decoration */}
-      <div className="absolute inset-0 -z-10">
-        <div className="absolute top-1/2 left-0 w-72 h-72 bg-primary/5 rounded-full blur-3xl" />
-        <div className="absolute bottom-0 right-0 w-96 h-96 bg-accent/5 rounded-full blur-3xl" />
-      </div>
-
+    <section id="analyzer" className="py-16 lg:py-24">
       <div className="container mx-auto px-4">
-        <div className="max-w-3xl mx-auto text-center mb-12 animate-fade-in">
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-primary/10 text-primary text-xs font-medium mb-4">
-            <Brain className="w-3.5 h-3.5" />
-            Resume Analysis
-          </div>
-          <h2 className="font-display text-3xl md:text-4xl font-bold text-foreground mb-4">
-            Resume Analyzer
-          </h2>
-          <p className="text-muted-foreground text-lg">
-            Upload your resume to get instant ATS score. Add a job description for JD match analysis.
-          </p>
+        <div className="mx-auto mb-12 max-w-3xl border-b border-border pb-8">
+          <div className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.14em] text-primary"><Brain className="h-4 w-4" />Resume analysis</div>
+          <h2 className="text-3xl font-semibold tracking-tight md:text-4xl">Resume Analyzer</h2>
+          <p className="mt-3 max-w-2xl text-base leading-7 text-muted-foreground">Upload a PDF or paste the text. Add a job description when you want recommendations tailored to a specific role.</p>
           
-          {/* History button */}
-          <div className="mt-4">
-            <AnalysisHistory onLoadAnalysis={handleLoadAnalysis} />
-          </div>
         </div>
 
-        {!results ? (
-          <div className="max-w-4xl mx-auto animate-slide-up" style={{ animationDelay: "0.1s" }}>
-            <div className="bg-card rounded-2xl shadow-card hover:shadow-card-hover transition-all duration-300 p-6 md:p-8 border border-border card-shine">
+          <div className="max-w-4xl mx-auto">
+            <div className="rounded-lg border border-border bg-card p-6 shadow-card md:p-8">
               
               {/* Mode Selection */}
               <div className="mb-8">
                 <Label className="text-sm font-medium mb-3 block">Analysis Mode</Label>
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid gap-3 md:grid-cols-2">
                   <button
                     onClick={() => setAnalysisMode("normal")}
-                    className={`p-4 rounded-xl border-2 transition-all duration-200 text-left ${
+                    aria-pressed={analysisMode === "normal"}
+                    type="button"
+                    className={`rounded-md border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       analysisMode === "normal"
                         ? "border-primary bg-primary/5"
                         : "border-border hover:border-primary/50"
                     }`}
                   >
                     <div className="flex items-center gap-3 mb-2">
-                      <div className={`p-2 rounded-lg ${analysisMode === "normal" ? "bg-primary/10" : "bg-muted"}`}>
+                        <div className={`rounded-md p-2 ${analysisMode === "normal" ? "bg-primary/10" : "bg-muted"}`}>
                         <Cpu className={`w-5 h-5 ${analysisMode === "normal" ? "text-primary" : "text-muted-foreground"}`} />
                       </div>
                       <span className="font-semibold">Normal Review</span>
@@ -363,14 +328,16 @@ const AnalyzerSection = () => {
                   
                   <button
                     onClick={() => setAnalysisMode("ai")}
-                    className={`p-4 rounded-xl border-2 transition-all duration-200 text-left ${
+                    aria-pressed={analysisMode === "ai"}
+                    type="button"
+                    className={`rounded-md border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       analysisMode === "ai"
                         ? "border-primary bg-primary/5"
                         : "border-border hover:border-primary/50"
                     }`}
                   >
                     <div className="flex items-center gap-3 mb-2">
-                      <div className={`p-2 rounded-lg ${analysisMode === "ai" ? "bg-primary/10" : "bg-muted"}`}>
+                        <div className={`rounded-md p-2 ${analysisMode === "ai" ? "bg-primary/10" : "bg-muted"}`}>
                         <Sparkles className={`w-5 h-5 ${analysisMode === "ai" ? "text-primary" : "text-muted-foreground"}`} />
                       </div>
                       <span className="font-semibold">AI Review</span>
@@ -454,26 +421,25 @@ const AnalyzerSection = () => {
 
               <div className="flex justify-center">
                 <Button
-                  variant="hero"
+                  variant="default"
                   size="xl"
                   onClick={handleAnalyze}
                   disabled={isAnalyzing}
-                  className="min-w-[220px] group relative overflow-hidden"
+                  className="min-w-[220px]"
                 >
                   {isAnalyzing ? (
                     <>
                       <Loader2 className="w-5 h-5 animate-spin" />
-                      <span className="animate-pulse">Analyzing...</span>
+                      <span>Analyzing…</span>
                     </>
                   ) : (
                     <>
                       {analysisMode === "ai" ? (
-                        <Sparkles className="w-5 h-5 transition-transform group-hover:rotate-12" />
+                        <Sparkles className="w-5 h-5" />
                       ) : (
-                        <Cpu className="w-5 h-5 transition-transform group-hover:rotate-12" />
+                        <Cpu className="w-5 h-5" />
                       )}
                       {analysisMode === "ai" ? "AI Analyze" : "Analyze Resume"}
-                      <Zap className="w-4 h-4 absolute right-4 opacity-0 group-hover:opacity-100 transition-all group-hover:translate-x-0 translate-x-2" />
                     </>
                   )}
                 </Button>
@@ -491,51 +457,8 @@ const AnalyzerSection = () => {
                 }}
               />
               
-              {/* Feature hints */}
-              <div className="flex flex-wrap justify-center gap-4 mt-6 text-xs text-muted-foreground">
-                {[
-                  "ATS Score", 
-                  "Structure Analysis", 
-                  "Suggestions", 
-                  jobDescription.trim() ? "JD Match" : "",
-                  analysisMode === "ai" ? "AI-Powered" : "Local Analysis"
-                ].filter(Boolean).map((feature) => (
-                  <span key={feature} className="flex items-center gap-1.5 px-3 py-1.5 bg-muted/50 rounded-full">
-                    <span className="w-1.5 h-1.5 rounded-full bg-primary/60" />
-                    {feature}
-                  </span>
-                ))}
-              </div>
             </div>
           </div>
-        ) : (
-          <>
-            <ResultsSection 
-              results={results} 
-              resumeText={resumeText}
-              jobDescription={jobDescription}
-              onReset={resetAnalysis} 
-            />
-            {analysisMode === "ai" && (
-              <BiasAuditSection
-                resumeText={resumeText}
-                jobDescription={jobDescription}
-                geminiApiKey={geminiApiKey}
-              />
-            )}
-            <TailoredResumeSection
-              resumeText={resumeText}
-              jobDescription={jobDescription}
-              results={results}
-              geminiApiKey={geminiApiKey}
-            />
-            <ResumeChat 
-              resumeText={resumeText} 
-              jobDescription={jobDescription} 
-              analysisResults={results}
-            />
-          </>
-        )}
       </div>
     </section>
   );

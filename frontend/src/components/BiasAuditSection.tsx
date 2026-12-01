@@ -9,7 +9,7 @@ import {
 import { Button } from "./ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { cn } from "@/lib/utils";
-import { getApiBaseUrl } from "@/lib/api";
+import { apiBiasAudit, DEFAULT_GEMINI_MODEL } from "@/lib/api";
 
 interface BiasVariantResult {
   variant: string;
@@ -43,26 +43,13 @@ const BiasAuditSection = ({
     setIsLoading(true);
     setError(null);
     try {
-      const backendUrl = getApiBaseUrl();
-      const response = await fetch(`${backendUrl || "/api"}/audit-bias`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          resumeText,
-          jobDescription: jobDescription?.trim() || null,
-          geminiApiKey: geminiApiKey?.trim() || null,
-          modelName: "gemini-1.5-flash",
-        }),
-      });
-
-      if (!response.ok) {
-        const errData = await response
-          .json()
-          .catch(() => ({ detail: "Unknown error" }));
-        throw new Error(errData.detail || "Bias audit failed");
-      }
-
-      const data: BiasAuditResult = await response.json();
+      if (!geminiApiKey?.trim()) throw new Error("Add your Gemini API key before running the bias audit.");
+      const data = await apiBiasAudit(
+        resumeText,
+        jobDescription?.trim() || null,
+        geminiApiKey.trim(),
+        DEFAULT_GEMINI_MODEL,
+      ) as BiasAuditResult;
       setResult(data);
     } catch (err) {
       setError(

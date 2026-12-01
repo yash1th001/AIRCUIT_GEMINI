@@ -1,86 +1,97 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
-import { apiSignUp, apiSignIn, apiGetMe, setToken, clearToken, apiFetch } from '@/lib/api';
+import { createContext, ReactNode, useContext, useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  apiGetMe,
+  apiLogout,
+  apiSignIn,
+  apiSignUp,
+  AuthUser,
+  configureAuthenticationFailureHandler,
+} from "@/lib/api";
 
-interface AuthUser {
-  id: string;
-  email: string;
+export const ME_QUERY_KEY = ["me"] as const;
+
+export function useMe() {
+  return useQuery<AuthUser | null>({
+    queryKey: ME_QUERY_KEY,
+    queryFn: apiGetMe,
+    retry: false,
+    staleTime: 5 * 60 * 1000,
+  });
 }
 
-interface AuthContextType {
+interface AuthContextValue {
   user: AuthUser | null;
   isLoading: boolean;
-  signUp: (email: string, password: string) => Promise<{ error: Error | null }>;
+  signUp: (name: string, email: string, password: string) => Promise<{ error: Error | null }>;
   signIn: (email: string, password: string) => Promise<{ error: Error | null }>;
   signOut: () => Promise<void>;
 }
 
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-export const AuthProvider = ({ children }: { children: ReactNode }) => {
-  const [user, setUser] = useState<AuthUser | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
+  const me = useMe();
 
-  // On mount: pre-warm backend & check if we have a valid stored token
   useEffect(() => {
-    // Fire background ping immediately to wake Render instance before user clicks Sign Up
-    apiFetch("/").catch(() => {});
-
-    const initializeAuth = async () => {
-      try {
-        const token = localStorage.getItem('auth_token');
-        if (token) {
-          const me = await apiGetMe();
-          if (me) {
-            setUser(me);
-          } else {
-            clearToken();
-          }
-        }
-      } finally {
-        setIsLoading(false);
+    configureAuthenticationFailureHandler(() => {
+      queryClient.clear();
+      const next = `${window.location.pathname}${window.location.search}`;
+      if (window.location.pathname !== "/auth") {
+        window.location.assign(`/auth?next=${encodeURIComponent(next)}`);
       }
-    };
-    initializeAuth();
-  }, []);
+    });
+    return () => configureAuthenticationFailureHandler(null);
+  }, [queryClient]);
 
-  const signUp = async (email: string, password: string) => {
+  const setAuthenticatedUser = (user: AuthUser) => {
+    queryClient.setQueryData(ME_QUERY_KEY, user);
+  };
+
+  const signUp = async (name: string, email: string, password: string) => {
     try {
-      const data = await apiSignUp(email, password);
-      setToken(data.access_token);
-      setUser(data.user);
+      const response = await apiSignUp(name, email, password);
+      setAuthenticatedUser(response.user);
       return { error: null };
-    } catch (err) {
-      return { error: err as Error };
+    } catch (error) {
+      return { error: error instanceof Error ? error : new Error("Sign up failed") };
     }
   };
 
   const signIn = async (email: string, password: string) => {
     try {
-      const data = await apiSignIn(email, password);
-      setToken(data.access_token);
-      setUser(data.user);
+      const response = await apiSignIn(email, password);
+      setAuthenticatedUser(response.user);
       return { error: null };
-    } catch (err) {
-      return { error: err as Error };
+    } catch (error) {
+      return { error: error instanceof Error ? error : new Error("Sign in failed") };
     }
   };
 
   const signOut = async () => {
-    clearToken();
-    setUser(null);
+    await apiLogout();
+    queryClient.clear();
+    queryClient.setQueryData(ME_QUERY_KEY, null);
   };
 
   return (
-    <AuthContext.Provider value={{ user, isLoading, signUp, signIn, signOut }}>
+    <AuthContext.Provider
+      value={{
+        user: me.data ?? null,
+        isLoading: me.isLoading,
+        signUp,
+        signIn,
+        signOut,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );
-};
+}
 
-export const useAuth = () => {
+export function useAuth() {
   const context = useContext(AuthContext);
-  if (context === undefined) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
+  if (!context) throw new Error("useAuth must be used within an AuthProvider");
   return context;
-};
+}

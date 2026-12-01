@@ -29,9 +29,10 @@ interface AnalysisRecord {
 
 interface AnalysisHistoryProps {
   onLoadAnalysis: (result: AnalysisResult, resumeText: string, jobDescription: string) => void;
+  inline?: boolean;
 }
 
-const AnalysisHistory = ({ onLoadAnalysis }: AnalysisHistoryProps) => {
+const AnalysisHistory = ({ onLoadAnalysis, inline = false }: AnalysisHistoryProps) => {
   const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [history, setHistory] = useState<AnalysisRecord[]>([]);
@@ -53,10 +54,10 @@ const AnalysisHistory = ({ onLoadAnalysis }: AnalysisHistoryProps) => {
   };
 
   useEffect(() => {
-    if (isOpen && user) {
+    if ((inline || isOpen) && user) {
       fetchHistory();
     }
-  }, [isOpen, user]);
+  }, [inline, isOpen, user]);
 
   const handleDelete = async (id: string) => {
     setDeletingId(id);
@@ -119,6 +120,99 @@ const AnalysisHistory = ({ onLoadAnalysis }: AnalysisHistoryProps) => {
 
   if (!user) return null;
 
+  const historyContent = isLoading ? (
+    <div className="flex items-center justify-center py-12">
+      <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+    </div>
+  ) : history.length === 0 ? (
+    <div className="text-center py-12">
+      <FileText className="h-12 w-12 mx-auto text-muted-foreground/50 mb-4" />
+      <p className="text-muted-foreground">No analysis history yet.</p>
+      <p className="text-sm text-muted-foreground/70">
+        Your resume analyses will appear here.
+      </p>
+    </div>
+  ) : (
+    <ScrollArea className={inline ? "max-h-[70vh] pr-2" : "max-h-[60vh] pr-4"}>
+      <div className="space-y-3">
+        {history.map((record) => (
+          <Card
+            key={record.id}
+            className="p-4 hover:bg-muted/50 transition-colors"
+          >
+            <div className="flex items-start gap-4">
+              <div className="flex-shrink-0">
+                <ScoreCircle 
+                  score={record.ats_score} 
+                  size="sm" 
+                  label="ATS"
+                />
+              </div>
+              
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2 text-sm text-muted-foreground mb-2">
+                  <Calendar className="h-3.5 w-3.5" />
+                  {formatDate(record.created_at)}
+                </div>
+                
+                <div className="flex flex-wrap gap-3 text-sm">
+                  <span className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-md">
+                    <Target className="h-3.5 w-3.5 text-primary" />
+                    ATS: {record.ats_score}%
+                  </span>
+                  {record.jd_match_score !== null && (
+                    <span className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-md">
+                      <Target className="h-3.5 w-3.5 text-accent" />
+                      JD Match: {record.jd_match_score}%
+                    </span>
+                  )}
+                  <span className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-md">
+                    Structure: {record.structure_score}%
+                  </span>
+                </div>
+                
+                {record.job_description && (
+                  <p className="text-xs text-muted-foreground mt-2 truncate">
+                    JD: {record.job_description.substring(0, 80)}...
+                  </p>
+                )}
+              </div>
+              
+              <div className="flex gap-2 flex-shrink-0">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => handleLoad(record)}
+                  title="View analysis"
+                >
+                  <Eye className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => handleDelete(record.id)}
+                  disabled={deletingId === record.id}
+                  className="text-destructive hover:text-destructive"
+                  title="Delete analysis"
+                >
+                  {deletingId === record.id ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-4 w-4" />
+                  )}
+                </Button>
+              </div>
+            </div>
+          </Card>
+        ))}
+      </div>
+    </ScrollArea>
+  );
+
+  if (inline) {
+    return <div className="space-y-4">{historyContent}</div>;
+  }
+
   return (
     <>
       <Button
@@ -139,95 +233,7 @@ const AnalysisHistory = ({ onLoadAnalysis }: AnalysisHistoryProps) => {
               Analysis History
             </DialogTitle>
           </DialogHeader>
-
-          {isLoading ? (
-            <div className="flex items-center justify-center py-12">
-              <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
-            </div>
-          ) : history.length === 0 ? (
-            <div className="text-center py-12">
-              <FileText className="h-12 w-12 mx-auto text-muted-foreground/50 mb-4" />
-              <p className="text-muted-foreground">No analysis history yet.</p>
-              <p className="text-sm text-muted-foreground/70">
-                Your resume analyses will appear here.
-              </p>
-            </div>
-          ) : (
-            <ScrollArea className="max-h-[60vh] pr-4">
-              <div className="space-y-3">
-                {history.map((record) => (
-                  <Card
-                    key={record.id}
-                    className="p-4 hover:bg-muted/50 transition-colors"
-                  >
-                    <div className="flex items-start gap-4">
-                      <div className="flex-shrink-0">
-                        <ScoreCircle 
-                          score={record.ats_score} 
-                          size="sm" 
-                          label="ATS"
-                        />
-                      </div>
-                      
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 text-sm text-muted-foreground mb-2">
-                          <Calendar className="h-3.5 w-3.5" />
-                          {formatDate(record.created_at)}
-                        </div>
-                        
-                        <div className="flex flex-wrap gap-3 text-sm">
-                          <span className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-md">
-                            <Target className="h-3.5 w-3.5 text-primary" />
-                            ATS: {record.ats_score}%
-                          </span>
-                          {record.jd_match_score !== null && (
-                            <span className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-md">
-                              <Target className="h-3.5 w-3.5 text-accent" />
-                              JD Match: {record.jd_match_score}%
-                            </span>
-                          )}
-                          <span className="flex items-center gap-1.5 px-2 py-1 bg-muted rounded-md">
-                            Structure: {record.structure_score}%
-                          </span>
-                        </div>
-                        
-                        {record.job_description && (
-                          <p className="text-xs text-muted-foreground mt-2 truncate">
-                            JD: {record.job_description.substring(0, 80)}...
-                          </p>
-                        )}
-                      </div>
-                      
-                      <div className="flex gap-2 flex-shrink-0">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          onClick={() => handleLoad(record)}
-                          title="View analysis"
-                        >
-                          <Eye className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          onClick={() => handleDelete(record.id)}
-                          disabled={deletingId === record.id}
-                          className="text-destructive hover:text-destructive"
-                          title="Delete analysis"
-                        >
-                          {deletingId === record.id ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-4 w-4" />
-                          )}
-                        </Button>
-                      </div>
-                    </div>
-                  </Card>
-                ))}
-              </div>
-            </ScrollArea>
-          )}
+          {historyContent}
         </DialogContent>
       </Dialog>
     </>

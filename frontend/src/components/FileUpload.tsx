@@ -11,7 +11,7 @@ interface FileUploadProps {
   isLoading?: boolean;
 }
 
-const FileUpload = ({ label, accept = ".pdf,.doc,.docx,.txt", onFileSelect, file, isLoading = false }: FileUploadProps) => {
+const FileUpload = ({ label, accept = ".pdf,.txt", onFileSelect, file, isLoading = false }: FileUploadProps) => {
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -79,7 +79,7 @@ const FileUpload = ({ label, accept = ".pdf,.doc,.docx,.txt", onFileSelect, file
               Drop your file here or <span className="text-primary underline-offset-4 hover:underline">browse</span>
             </p>
             <p className="text-xs text-muted-foreground mt-1">
-              Supports PDF, DOC, DOCX, TXT
+              Supports PDF, TXT
             </p>
           </div>
           

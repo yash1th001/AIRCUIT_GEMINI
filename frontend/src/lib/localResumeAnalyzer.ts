@@ -76,6 +76,8 @@ function calculateTF(tokens: string[]): Map<string, number> {
 }
 
 // Calculate TF-IDF similarity between resume and job description
+const MATCH_STOP_WORDS = new Set('about after again all also and are been before being between but can could did for from had has have how into its more most not our should than that their them there these they this those through to was were what when where which who will with would you your'.split(' '));
+
 function calculateTFIDFSimilarity(resumeText: string, jobDescription: string): number {
   const resumeTokens = tokenize(resumeText);
   const jdTokens = tokenize(jobDescription);
@@ -84,7 +86,7 @@ function calculateTFIDFSimilarity(resumeText: string, jobDescription: string): n
   const jdTF = calculateTF(jdTokens);
   
   // Get all unique terms from JD
-  const jdTerms = new Set(jdTokens);
+  const jdTerms = new Set(jdTokens.filter(term => !MATCH_STOP_WORDS.has(term)));
   
   // Count how many JD terms appear in resume with their relative importance
   let matchScore = 0;
@@ -103,7 +105,8 @@ function calculateTFIDFSimilarity(resumeText: string, jobDescription: string): n
     }
   });
   
-  return totalWeight > 0 ? (matchScore / totalWeight) * 100 : 50;
+  // No useful JD terms is an unknown match, not a fabricated 50% match.
+  return totalWeight > 0 ? Math.round((matchScore / totalWeight) * 100) : 0;
 }
 
 // Check for section presence
@@ -132,53 +135,45 @@ function detectSections(text: string): { name: string; present: boolean; quality
 // Calculate ATS score based on various factors
 function calculateATSScore(resumeText: string): { score: number; details: string[] } {
   const textLower = resumeText.toLowerCase();
-  const tokens = tokenize(resumeText);
   const details: string[] = [];
   let score = 0;
+  let maximum = 0;
   
   // Check for contact information (15 points)
   const hasEmail = textLower.includes('@') && textLower.match(/[\w.-]+@[\w.-]+\.\w+/);
   const hasPhone = textLower.match(/\d{3}[-.\s]?\d{3}[-.\s]?\d{4}/) || textLower.match(/\(\d{3}\)\s?\d{3}[-.\s]?\d{4}/);
   
-  if (hasEmail) { score += 5; details.push("✓ Email found"); }
-  else details.push("✗ Missing email");
-  
-  if (hasPhone) { score += 5; details.push("✓ Phone number found"); }
-  else details.push("✗ Missing phone number");
+  const award = (points: number, passed: boolean, good: string, bad: string) => {
+    maximum += points;
+    if (passed) { score += points; details.push(`✓ ${good}`); }
+    else details.push(`✗ ${bad}`);
+  };
+
+  award(10, Boolean(hasEmail), "Email found", "Missing email");
+  award(10, Boolean(hasPhone), "Phone number found", "Missing phone number");
   
   // Check for location (5 points)
   const locationPatterns = ['city', 'state', 'location', 'address', /\b[A-Z][a-z]+,\s*[A-Z]{2}\b/];
   const hasLocation = locationPatterns.some(p => typeof p === 'string' ? textLower.includes(p) : p.test(resumeText));
-  if (hasLocation) { score += 5; details.push("✓ Location found"); }
+  award(5, hasLocation, "Location found", "Missing location");
   
   // Check for summary section (10 points)
   const summaryPatterns = ['summary', 'objective', 'profile'];
-  if (summaryPatterns.some(p => textLower.includes(p))) {
-    score += 10;
-    details.push("✓ Summary section found");
-  }
+  award(10, summaryPatterns.some(p => textLower.includes(p)), "Summary section found", "Add a professional summary");
   
   // Check for experience section (15 points)
-  if (textLower.includes('experience')) {
-    score += 15;
-    details.push("✓ Experience section found");
-  }
+  award(15, textLower.includes('experience') || textLower.includes('employment'), "Experience section found", "Add a work experience section");
   
   // Check for education (10 points)
-  if (textLower.includes('education') || textLower.includes('degree') || textLower.includes('university')) {
-    score += 10;
-    details.push("✓ Education section found");
-  }
+  award(10, textLower.includes('education') || textLower.includes('degree') || textLower.includes('university'), "Education section found", "Add an education section");
   
   // Check for skills section (10 points)
-  if (textLower.includes('skills') || textLower.includes('skill')) {
-    score += 10;
-    details.push("✓ Skills section found");
-  }
+  award(10, textLower.includes('skills') || textLower.includes('skill'), "Skills section found", "Add a dedicated skills section");
   
   // Check for action verbs (15 points)
   const actionVerbCount = ATS_KEYWORDS.action_verbs.filter(verb => textLower.includes(verb)).length;
   const actionVerbScore = Math.min(actionVerbCount * 1.5, 15);
+  maximum += 15;
   score += actionVerbScore;
   if (actionVerbCount >= 5) {
     details.push(`✓ Good use of action verbs (${actionVerbCount} found)`);
@@ -188,6 +183,7 @@ function calculateATSScore(resumeText: string): { score: number; details: string
   
   // Check for quantifiable achievements (10 points)
   const hasNumbers = resumeText.match(/\d+%|\$\d+|\d+\+|\d+ (years|months|projects|clients|team)/gi);
+  maximum += 10;
   if (hasNumbers && hasNumbers.length >= 3) {
     score += 10;
     details.push("✓ Good quantifiable achievements");
@@ -196,13 +192,14 @@ function calculateATSScore(resumeText: string): { score: number; details: string
   }
   
   // Check for standard formatting (5 points)
-  const bulletPoints = resumeText.match(/[•\-\*]/g);
+  const bulletPoints = resumeText.match(/[•*-]/g);
+  maximum += 5;
   if (bulletPoints && bulletPoints.length >= 5) {
     score += 5;
     details.push("✓ Good use of bullet points");
   }
   
-  return { score: Math.min(Math.round(score), 100), details };
+  return { score: maximum > 0 ? Math.round((score / maximum) * 100) : 0, details };
 }
 
 // Calculate structure score
@@ -215,7 +212,7 @@ function calculateStructureScore(resumeText: string): { score: number; formattin
   score += (presentSections / sections.length) * 30;
   
   // Check for bullet points (15 points)
-  const bulletMatches = resumeText.match(/[•\-\*]\s/g);
+  const bulletMatches = resumeText.match(/[•*-]\s/g);
   if (bulletMatches && bulletMatches.length >= 10) {
     score += 15;
     formatting.push("Good use of bullet points");
@@ -362,7 +359,7 @@ function generateSuggestions(resumeText: string, jobDescription?: string): {
     improvements.push("Add quantifiable achievements with numbers (%, $, metrics)");
   }
   
-  if (!resumeText.match(/[•\-\*]/g) || resumeText.match(/[•\-\*]/g)!.length < 5) {
+  if (!resumeText.match(/[•*-]/g) || resumeText.match(/[•*-]/g)!.length < 5) {
     improvements.push("Use more bullet points to highlight achievements");
   }
   

@@ -33,9 +33,9 @@ The AI mode is a comprehensive pipeline designed for both deep analysis and rese
 2. **PII Stripping**: Employs regex to mask emails and phone numbers (replacing with `[EMAIL]` and `[PHONE]`) to prevent PII-based hallucination or basic bias before reaching the LLM.
 3. **Early Bias Detection**: Scans for high-risk demographic keywords (age, marital status, nationality, religion) and flags the analysis if found.
 4. **Caching**: Computes a SHA-256 hash of the resume + JD. If an identical context was recently analyzed, it returns the cached result (Time: <50ms).
-5. **Semantic Similarity (NLP)**: If a JD is provided, uses `sentence-transformers` (`all-MiniLM-L6-v2`) to compute a pure cosine similarity vector score between the resume and JD embeddings.
-6. **Gemini Execution**: Sends the heavily structured system prompt and cleaned text to the `gemini-2.5-flash-lite` model.
-7. **Audit Logging**: Asynchronously logs the analysis results, scores, and metadata to MongoDB for research and tracking.
+5. **Hybrid Semantic Similarity (NLP)**: If a JD is provided, `backend/nlp_pipeline.py` computes a **Hybrid Similarity Score** (`0.7 * dense_cosine + 0.3 * lexical_tf`) using Gemini dense embeddings (`gemini-embedding-001`) across both the full resume and extracted resume sections (`SUMMARY`, `WORK EXPERIENCE`, `SKILLS`, etc.), with a stopword-filtered sublinear-TF fallback.
+6. **Gemini Execution (Structured Outputs)**: Sends the structured rubric prompt to `gemini-2.5-flash` (with automatic fallback chain) using native `response_schema` JSON enforcement.
+7. **Audit Logging**: Asynchronously logs the analysis results, scores, semantic breakdown, and metadata to MongoDB for research and tracking.
 
 #### AI Scoring Breakdown (XAI)
 To provide Explainable AI (XAI), the model is forced to return a `scoreBreakdown` object. For every single point awarded across ATS, JD Match, and Structure, the AI must provide a `criterionName`, `scoreAwarded`, `maxPossible`, and a concise explanation (`evidence`) justifying the exact score.
@@ -61,7 +61,7 @@ AIcruit is not just a UI wrapper over ChatGPT. It implements a fully engineered,
 
 | Feature | How It Works | Why It Matters (The Impact) |
 | :--- | :--- | :--- |
-| **Semantic Vector Matching** | Uses NLP (`all-MiniLM-L6-v2`) to compute mathematical similarity between the resume and JD *before* the LLM sees it. | **The Difference**: Traditional ATS relies on exact Ctrl+F keyword matches (missing "Django" if JD asks for "Python"). AIcruit understands the *meaning* of words, ensuring capable candidates aren't rejected due to synonymous vocabulary. |
+| **Hybrid Semantic Matching** | Uses `gemini-embedding-001` dense embeddings + sublinear-TF lexical scoring (`backend/nlp_pipeline.py`) at both document and section level *before* the LLM sees it. | **The Difference**: Traditional ATS relies on exact Ctrl+F keyword matches. Hybrid vector + lexical matching captures both synonymous skills and exact domain terms across sections. |
 | **XAI (Explainable AI) Breakdown** | Forces the LLM to return a strict JSON block detailing exactly *why* every single point was awarded/deducted. | **The Difference**: Most AI models are "Black Boxes" returning a single score (e.g., 75/100). AIcruit completely demystifies the scoring, providing clear, actionable evidence for every metric to build user trust. |
 | **FAIRE Bias Auditing** | Automatically runs the resume through the AI multiple times, swapping the candidate's name across demographic profiles (e.g., Western vs. South Asian) to test if the score changes. | **The Difference**: AI naturally inherits human biases from its training data. By actively measuring the score variance across demographics, AIcruit guarantees transparent and equitable evaluations, moving beyond basic "blind hiring." |
 | **Pre-LLM PII Stripping** | Uses regex to strip emails and phone numbers *before* sending data to Gemini. | **The Difference**: Prevents the LLM from hallucinating or forming subconscious biases based on email domains (e.g., student vs. enterprise) or regional phone codes. |

@@ -14,7 +14,7 @@ graph TD
     AI -->|Returns JSON Analysis| Backend
     Backend -->|Parses & Validates| Backend
     Backend -->|JSON Response| Frontend
-    Frontend -->|Stores Result| DB[(Supabase DB)]
+    Backend -->|Audit Log| DB[(MongoDB)]
     Frontend -->|Displays Report| User
 ```
 

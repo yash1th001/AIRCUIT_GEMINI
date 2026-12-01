@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { FileEdit, Loader2, Copy, Check, Download, FileText, Trophy, Target, LayoutGrid, Lightbulb, Plus, ArrowUp } from "lucide-react";
+import { FileEdit, Loader2, Copy, Check, Download, FileText, Lightbulb, Plus, ArrowUp } from "lucide-react";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { toast } from "@/hooks/use-toast";
@@ -17,7 +17,6 @@ interface TailoredResumeSectionProps {
 interface ResumeScores {
   atsScore: number;
   jdMatchScore?: number;
-  structureScore: number;
   feedback?: string;
 }
 
@@ -43,6 +42,9 @@ const TailoredResumeSection = ({
     setIsGenerating(true);
     setScores(null);
     try {
+      if (!jobDescription.trim()) {
+        throw new Error("Add a job description on the Analyze page before tailoring your resume.");
+      }
       if (!geminiApiKey) {
         toast({
           title: "Using Original Resume",
@@ -51,7 +53,6 @@ const TailoredResumeSection = ({
         setScores({
           atsScore: results.atsScore,
           jdMatchScore: results.jdMatchScore,
-          structureScore: results.structureScore,
         });
         setTailoredResumeText(resumeText.trim());
         setIsReady(true);
@@ -75,16 +76,17 @@ const TailoredResumeSection = ({
       }
 
       setScores({
-        atsScore: Math.min(100, results.atsScore + 15),
-        jdMatchScore: Math.min(100, (results.jdMatchScore || 60) + 20),
-        structureScore: results.structureScore,
+        atsScore: results.atsScore,
+        jdMatchScore: results.jdMatchScore,
       });
       setIsReady(true);
     } catch (error) {
       console.error("Failed to tailor resume:", error);
       toast({
         title: "Tailoring Failed",
-        description: "Could not tailor resume using AI. Falling back to original resume layout.",
+        description: error instanceof Error
+          ? error.message
+          : "Could not tailor resume using AI. Please try again.",
         variant: "destructive",
       });
       // Fallback to original
@@ -92,7 +94,6 @@ const TailoredResumeSection = ({
       setScores({
         atsScore: results.atsScore,
         jdMatchScore: results.jdMatchScore,
-        structureScore: results.structureScore,
       });
       setIsReady(true);
     } finally {
@@ -176,18 +177,18 @@ const TailoredResumeSection = ({
     results.suggestions.removals.length > 0;
 
   return (
-    <Card className="bg-card shadow-card border-border hover-lift animate-slide-up mt-8" style={{ animationDelay: "0.5s" }}>
+    <Card className="mt-8 border-border bg-card shadow-card">
       <CardHeader>
         <CardTitle className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <div className="w-10 h-10 rounded-xl bg-accent/10 flex items-center justify-center transition-transform hover:scale-110">
+            <div className="flex h-9 w-9 items-center justify-center rounded-md bg-muted">
               <FileEdit className="w-5 h-5 text-accent" />
             </div>
             Tailor & Export Resume
           </div>
           {!isReady && (
             <Button
-              variant="hero"
+              variant="default"
               size="sm"
               onClick={handleGenerateTailoredResume}
               disabled={isGenerating}
@@ -208,7 +209,7 @@ const TailoredResumeSection = ({
           )}
         </CardTitle>
         <p className="text-sm text-muted-foreground mt-2">
-          Automatically tailor your resume to align perfectly with the target job description, then export it as a clean, professionally formatted PDF.
+          Align your wording to the target role, review the edits, and export the version you want to use.
         </p>
       </CardHeader>
       <CardContent>
@@ -230,41 +231,7 @@ const TailoredResumeSection = ({
         {isReady && (
           <div className="space-y-6">
             {/* Score Display */}
-            {scores && (
-              <div className="bg-gradient-to-r from-primary/10 via-accent/5 to-primary/10 rounded-xl p-4 border border-primary/20">
-                <div className="flex flex-wrap items-center justify-center gap-6">
-                  <div className="flex items-center gap-2">
-                    <div className="w-10 h-10 rounded-lg bg-primary/20 flex items-center justify-center">
-                      <Trophy className="w-5 h-5 text-primary" />
-                    </div>
-                    <div>
-                      <p className="text-xs text-muted-foreground">Projected ATS Score</p>
-                      <p className="text-lg font-bold text-foreground">{scores.atsScore}%</p>
-                    </div>
-                  </div>
-                  {scores.jdMatchScore !== undefined && (
-                    <div className="flex items-center gap-2">
-                      <div className="w-10 h-10 rounded-lg bg-accent/20 flex items-center justify-center">
-                        <Target className="w-5 h-5 text-accent" />
-                      </div>
-                      <div>
-                        <p className="text-xs text-muted-foreground">Projected JD Match</p>
-                        <p className="text-lg font-bold text-foreground">{scores.jdMatchScore}%</p>
-                      </div>
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2">
-                    <div className="w-10 h-10 rounded-lg bg-primary/20 flex items-center justify-center">
-                      <LayoutGrid className="w-5 h-5 text-primary" />
-                    </div>
-                    <div>
-                      <p className="text-xs text-muted-foreground">Structure</p>
-                      <p className="text-lg font-bold text-foreground">{scores.structureScore}%</p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
+             {scores && <div className="flex items-center justify-between border-y border-border py-4"><div><p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">Current ATS score</p><p className="mt-1 text-2xl font-semibold text-foreground">{scores.atsScore}<span className="ml-1 text-sm font-normal text-muted-foreground">/100</span></p></div><p className="max-w-xs text-right text-sm text-muted-foreground">Use this version as a draft, then make the final call on every edit.</p></div>}
 
             {/* Suggestions Checklist */}
             {hasSuggestions && (
