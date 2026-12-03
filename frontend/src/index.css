@@ -115,12 +115,33 @@
   }
 
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply bg-background text-foreground antialiased select-none cursor-default;
     font-family: 'DM Sans', sans-serif;
   }
 
   h1, h2, h3, h4, h5, h6 {
     font-family: 'Plus Jakarta Sans', sans-serif;
+  }
+}
+
+@layer base {
+  input,
+  textarea,
+  [contenteditable="true"],
+  pre,
+  code,
+  .select-text {
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+  }
+
+  a,
+  button,
+  [role="button"],
+  select,
+  summary {
+    cursor: pointer;
   }
 }
 
